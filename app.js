@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const ROLES = [
   ['po', 'A – Preventivní prohlídka PO'], ['php', 'B – Hasicí přístroje'], ['hydranty', 'B2 – Hydranty'],
   ['pozarni_dvere', 'C – Požární uzávěry'], ['nouzove_osvetleni', 'C – Nouzové osvětlení'], ['ucpavky', 'C – Ucpávky'],
@@ -198,7 +198,7 @@ function rules() { return Object.assign({}, DEFAULT_RULES, (seznam && seznam.pra
 function rx(name) { return new RegExp(rules()[name]); }
 function inventoryOf(draft) {
   if (draft.novy_objekt === true || !draft.zdroj) return null;
-  const current = seznam.polozky.find(o => o.id === draft.zdroj.id);
+  const current = draft.zdroj_pevny ? null : seznam.polozky.find(o => o.id === draft.zdroj.id);
   const php = (current && current.php) || draft.zdroj.php;
   return php && Array.isArray(php.pristroje) && php.pristroje.length ? php : null;
 }
@@ -258,6 +258,7 @@ function phpFixes(draft) {
   return out;
 }
 function sourceOf(draft) {
+  if (draft.zdroj && draft.zdroj_pevny) return draft.zdroj;
   return (draft.zdroj && seznam.polozky.find(o => o.id === draft.zdroj.id)) || draft.zdroj || null;
 }
 function touch(draft) { draft.zmeneno = new Date().toISOString(); if (draft.stav === 'ulozeno') draft.stav = 'zmeneno'; drafts[draft.id] = draft; saveDrafts(); }
@@ -538,13 +539,31 @@ window.addEventListener('hashchange', route);
 function setTitle(text, back) { titleEl.textContent = text; backBtn.hidden = !back; document.title = text; }
 function clear() { app.replaceChildren(); document.querySelector('.fab')?.remove(); }
 
-async function applyList(data) {
+/* Nový seznam nesmí změnit checklist, který ještě není celý v OneDrive: koncept si ponechá podklady objektu
+   (evidence PHP, řádky protokolů) z dosavadního seznamu – zdroj_pevny; po odeslání se uvolní (uploadDraft). */
+function pinDraftSources() {
+  let changed = false;
+  for (const d of Object.values(drafts)) {
+    if (!d || !d.zdroj || d.zdroj_pevny || d.novy_objekt === true) continue;
+    if (d.stav === 'ulozeno' && d.nahrano === d.zmeneno) continue;
+    d.zdroj = seznam.polozky.find(o => o.id === d.zdroj.id) || d.zdroj;
+    d.zdroj_pevny = true; drafts[d.id] = d; changed = true;
+  }
+  if (changed) saveDrafts(true);
+}
+async function applyList(data, quiet) {
   if (data.schema !== 'lhutnik-telefon-1' || !Array.isArray(data.objekty)) throw new Error('Soubor není seznam objektů z lhůtníku.');
+  pinDraftSources();
   seznam = { vytvoreno: data.vytvoreno || '', nazev: data.nazev || '', polozky: data.objekty, katalog: data.katalog || seznam.katalog || [],
     pravidla: data.pravidla || seznam.pravidla || null, novy_objekt: data.novy_objekt || seznam.novy_objekt || null };
   await saveSeznam();
   const extra = ['po', 'hydranty', 'no'].map(k => data.objekty.filter(o => o[k]).length);
-  toast(`Načteno ${seznam.polozky.length} objektů (Kontrola PO ${extra[0]}, hydranty ${extra[1]}, NO ${extra[2]}).`, 5000);
+  if (!quiet) toast(`Načteno ${seznam.polozky.length} objektů (Kontrola PO ${extra[0]}, hydranty ${extra[1]}, NO ${extra[2]}).`, 5000);
+}
+function hhmm(iso) {
+  const d = new Date(iso); if (isNaN(d)) return '';
+  const t = d.toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString() ? t : `${d.getDate()}. ${d.getMonth() + 1}. ${t}`;
 }
 function importList(file) {
   const reader = new FileReader();
@@ -619,7 +638,9 @@ function renderList() {
     h('div', { class: 'card' }, searchInput, h('div', { style: 'height:8px' }), filterSelect,
       h('p', { class: 'muted', style: 'margin:8px 0 0' }, seznam.polozky.length
         ? `${seznam.polozky.length} objektů · seznam z ${seznam.vytvoreno || 'neznámého data'}${seznam.nazev ? ' · ' + seznam.nazev : ''}`
-        : 'Seznam zatím není načtený. V programu na PC: Lhůtník → Export pro telefon, soubor ulož do OneDrive a tady ho načti.')),
+          + (seznam.aktualizovano ? ` · Seznam aktualizován ${hhmm(seznam.aktualizovano)}` : '')
+        : od.connected() ? 'Seznam zatím není načtený – stáhne se sám z OneDrive, jakmile ho program na PC uloží (Lhůtník › Export pro telefon).'
+          : 'Seznam zatím není načtený. Propoj aplikaci s OneDrive (O aplikaci) – seznam z PC se pak stahuje sám.')),
     listBox);
 
   const showHidden = sessionStorage.getItem('revize.skryte') === '1';
@@ -1650,7 +1671,8 @@ function renderAbout() {
   const backup = () => downloadJsonRaw(backupJson(), `revize_zaloha_${todayIso()}.json`);
   const lastBackup = store.get('revize.zaloha', '');
   const cfg = od.cfg();
-  const status = od.connected() ? 'Propojeno – Synchronizovat stáhne seznam a odešle uložené checklisty.'
+  const status = od.connected() ? 'Propojeno – hotové checklisty se odesílají a změněný seznam z PC se stahuje sám '
+    + '(při otevření aplikace, po návratu signálu a každých 5 minut). Synchronizovat udělá obojí hned.'
     : cfg.clientId ? 'Nepřihlášeno.' : 'Nenastaveno – vlož ID aplikace z registrace v Microsoft Entra (postup v návodu na PC).';
   app.append(h('div', { class: 'card' },
     h('div', { style: 'font-weight:650' }, 'OneDrive – automatická výměna s PC'),
@@ -1754,6 +1776,7 @@ async function uploadDraft(draft) {
   const json = JSON.stringify(build(draft), null, 2);
   await od.upload(`${OD_DIR}/checklisty/${fileName(draft)}`, json);
   draft.stav = 'ulozeno'; draft.ulozeno = draft.ulozeno || new Date().toISOString(); draft.nahrano = draft.zmeneno;
+  delete draft.zdroj_pevny;   // odeslaný checklist už má PC – další úprava vychází z aktuálního seznamu
   drafts[draft.id] = draft; saveDrafts(true);
 }
 /* Záloha všech checklistů (i rozpracovaných) při každé synchronizaci: OneDrive › Revize_telefon › zalohy.
@@ -1826,17 +1849,48 @@ async function syncOneDrive() {
       await uploadDraft(draft); sent++;
     }
     let got = '';
-    const remote = await od.download(`${OD_DIR}/seznam.json`);
-    if (remote && remote.meta.lastModifiedDateTime !== seznam.od_zmeneno) {
-      await applyList(remote.data);
-      seznam.od_zmeneno = remote.meta.lastModifiedDateTime; await saveSeznam();
-      got = ` Nový seznam: ${seznam.polozky.length} objektů.`;
-    }
+    if (await pullList(false)) got = ` Nový seznam: ${seznam.polozky.length} objektů.`;
     toast(`Odesláno ${sent} checklistů.${skipped ? ` ${skipped} neúplných zůstalo v telefonu.` : ''}${got || ' Seznam je aktuální.'}${backup}`, 6000);
     if (!location.hash || location.hash === '#/') renderList();
   } catch (e) { toast(e.message, 7000); }
   finally { syncOneDrive.running = false; }
 }
+
+/* Seznam z PC (OneDrive › Revize_telefon › seznam.json; PC ho přepisuje samo po každé změně v lhůtníku).
+   Stáhne se jen při změně souboru (eTag z Microsoft Graph). Bez signálu platí poslední stažený seznam. */
+async function pullList(quiet) {
+  const meta = await od.graph(`${OD_DIR}/seznam.json`);
+  if (!meta) return false;
+  const tag = meta.eTag || '';
+  if (tag && tag === seznam.od_etag) return false;
+  if (!seznam.od_etag && seznam.od_zmeneno && seznam.od_zmeneno === meta.lastModifiedDateTime) {
+    seznam.od_etag = tag; await saveSeznam(); return false;   // stažený už dřív (starší verze aplikace)
+  }
+  const response = await fetch(meta['@microsoft.graph.downloadUrl']);
+  if (!response.ok) throw new Error('OneDrive: stažení seznamu se nezdařilo (' + response.status + ')');
+  await applyList(await response.json(), quiet);
+  seznam.od_zmeneno = meta.lastModifiedDateTime; seznam.od_etag = tag; seznam.aktualizovano = new Date().toISOString();
+  await saveSeznam();
+  return true;
+}
+async function autoPull() {
+  if (autoPull.running || syncOneDrive.running || !od.connected() || !navigator.onLine) return false;
+  autoPull.running = true;
+  try {
+    if (!await pullList(true)) return false;
+    toast(`Seznam aktualizován ${hhmm(seznam.aktualizovano)} – ${seznam.polozky.length} objektů.`, 5000);
+    // Otevřený checklist se nepřekresluje; seznam jen když se v něm zrovna nepíše.
+    const typing = document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+    if ((!location.hash || location.hash === '#/') && !typing) renderList();
+    return true;
+  } catch (e) {
+    store.set('revize.autostazeni', { chyba: e.message, kdy: new Date().toISOString() });
+    return false;
+  } finally { autoPull.running = false; }
+}
+/* Automatická výměna s OneDrive (start, návrat do aplikace, návrat signálu, každých 5 min):
+   nejdřív odeslat hotové checklisty, potom stáhnout změněný seznam. */
+async function autoSync() { await autoSend(); await autoPull(); }
 
 /* ------------------------------------------------------------------ start */
 function updateOnline() { document.getElementById('offline').hidden = navigator.onLine; }
@@ -1850,9 +1904,9 @@ document.getElementById('neodeslano').addEventListener('click', () => {
   window.scrollTo(0, 0);
 });
 window.addEventListener('online', updateOnline); window.addEventListener('offline', updateOnline);
-window.addEventListener('online', () => autoSend());
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') autoSend(); });
-setInterval(() => { if (document.visibilityState === 'visible') autoSend(); }, 5 * 60 * 1000);
+window.addEventListener('online', () => autoSync());
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') autoSync(); });
+setInterval(() => { if (document.visibilityState === 'visible') autoSync(); }, 5 * 60 * 1000);
 updateOnline();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   // Aplikace startuje z uložené kopie; nová verze se stáhne na pozadí a převezme se při dalším otevření.
@@ -1867,4 +1921,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 window.revize = { build, validate, newDraft, ensureDraft, icoOk, applyList, drafts: () => drafts, seznam: () => seznam };  // pro kontrolu a testy
-loadSeznam().then(loadDrafts).then(() => od.finishLogin()).catch(() => {}).then(route).then(() => autoSend());
+loadSeznam().then(loadDrafts).then(() => od.finishLogin()).catch(() => {}).then(route).then(() => autoSync());
