@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.6.4';
 const ROLES = [
   ['po', 'A – Preventivní prohlídka PO'], ['php', 'B – Hasicí přístroje'], ['hydranty', 'B2 – Hydranty'],
   ['pozarni_dvere', 'C – Požární uzávěry'], ['nouzove_osvetleni', 'C – Nouzové osvětlení'], ['ucpavky', 'C – Ucpávky'],
@@ -188,6 +188,13 @@ function phoneHref(phone) { const n = phoneNumber(phone); return n ? 'tel:' + n 
 // SMS otevře aplikaci Zprávy s předvyplněným příjemcem; text napíše a odešle uživatel.
 function smsHref(phone) { const n = phoneNumber(phone); return n ? 'sms:' + n : null; }
 function yearOf(draft) { return Number((draft.datum || todayIso()).slice(0, 4)); }
+/* Životnost PHP podle druhu – stejná pravidla jako PC (sprava_objektu.zivotnost_php). */
+function phpZivotnost(druh) {
+  const d = norm(druh).replace(/\s/g, '');
+  if (d.startsWith('ciste')) return 20;
+  if (/^(s|co)/.test(d)) return 40;
+  return /^(p|v)/.test(d) ? 20 : null;
+}
 /* Jednoduchá pravidla (délky textů, formáty) posílá PC v seznam.json („pravidla“, pravidla_checklistu.py);
    výchozí hodnoty níže platí, dokud seznam pravidla nemá. Logická pravidla jsou ve validate(). */
 const DEFAULT_RULES = {
@@ -363,11 +370,15 @@ function validate(draft) {
     }
     if (row.akce === 'EVIDENCE') {
       if (!row.druh) errors.push(`${label}: chybí druh.`);
-      // Program z nich počítá stav přístroje (TZ, životnost); bez nich checklist nepřijme.
+      // Stejně jako formulář Údaje zařízení na PC (5. 12. 2026): Příští TZ = rok příští tlakové zkoušky ze štítku
+      // (prázdná = PC ji spočítá v cyklu od roku výroby), Vyřazen = ruční rok vyřazení (prázdný = spočítá konec životnosti).
       if (!String(row.rok_vyroby || '').trim()) errors.push(`${label}: chybí rok výroby.`);
-      if (!String(row.rok_tz || '').trim()) errors.push(`${label}: chybí rok poslední TZ.`);
+      const kontrola = yearOf(draft), made = Number(row.rok_vyroby), ret = Number(row.vyrazen || 0);
+      const life = phpZivotnost(row.druh);
+      if (ret && ret <= kontrola) errors.push(`${label}: rok vyřazení ${ret} není po roce kontroly ${kontrola} – oprav ho, nebo přístroj smaž.`);
+      else if (!ret && made && life && kontrola >= made + life) errors.push(`${label}: přístroj dosáhl konce životnosti v roce ${made + life} – v provozu být nemůže (smaž ho, oprav rok výroby nebo zadej pozdější rok vyřazení).`);
     }
-    for (const year of ['rok_vyroby', 'rok_tz']) {
+    for (const year of ['rok_vyroby', 'rok_tz', 'pristi_tz', 'vyrazen']) {
       if (row[year] && !rx('rok').test(row[year])) errors.push(`${label}: rok musí být čtyřmístný (např. 2019).`);
     }
   });
@@ -454,7 +465,12 @@ function build(draft) {
       Object.assign(base, { druh: text(row.druh), vyrobce: text(row.vyrobce), model: text(row.model),
         rok_vyroby: num(row.rok_vyroby), umisteni: text(row.umisteni) });
     }
-    if (row.akce === 'EVIDENCE') base.rok_tz = num(row.rok_tz);
+    if (row.akce === 'EVIDENCE') {
+      // Příští TZ (od 1.6.2); starší koncept v telefonu může mít ještě rok poslední TZ – PC ho přepočítá.
+      if (text(row.pristi_tz)) base.pristi_tz = num(row.pristi_tz);
+      else if (text(row.rok_tz)) base.rok_tz = num(row.rok_tz);
+      if (text(row.vyrazen)) base.vyrazen = num(row.vyrazen);
+    }
     if (row.akce === 'VYM') base.nove_vyrobni_cislo = text(row.nove_vyrobni_cislo);
     if (text(row.poznamka)) base.poznamka = text(row.poznamka);
     (row.akce === 'EVIDENCE' ? evidence : changes).push(base);
@@ -517,7 +533,9 @@ function build(draft) {
 
 function fileName(draft) {
   const ascii = norm(draft.adresa).replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'objekt';
-  return `checklist_${draft.datum}_${ascii}.json`;
+  // Ruční objekt (mimo seznam) nese i své id: dva ruční checklisty téhož dne si soubor nepřepíšou.
+  const rucni = String(draft.id || '').startsWith('rucni:') ? '_' + String(draft.id).slice(6).replace(/[^a-z0-9]/gi, '') : '';
+  return `checklist_${draft.datum}_${ascii}${rucni}.json`;
 }
 
 /* ------------------------------------------------------------------ obrazovky */
@@ -770,6 +788,34 @@ function sharedStarted(shared) {
   return ROLES.some(([role]) => (src && src.casti || []).includes(role) && shared.stavy[role] !== 'nejasne');
 }
 
+/* Minule zjištěné závady z dokumentů objektu (jen informace, nic se nezapisuje): vadné hadice hydrantů
+   (příloha 3), výrok Závěru jiný než „odpovídá“ a svítidla NO ve stavu jiném než „vyhovuje“. PHP se neukazují. */
+const digitsOf = text => { const m = /\d+/.exec(String(text || '')); return m ? m[0] : ''; };
+const squash = text => norm(text).replace(/\s+/g, ' ');
+function hoseDefect(hyd, row) {
+  const list = (hyd && hyd.hadice && hyd.hadice.vadne) || [];
+  return list.find(v => squash(v.umisteni) === squash(row.umisteni)
+    && (!digitsOf(v.id) || !digitsOf(row.id) || digitsOf(v.id) === digitsOf(row.id)));
+}
+function badLight(row) { return !!String(row.stav || '').trim() && norm(row.stav) !== 'vyhovuje'; }
+function previousFindings(src) {
+  if (!src) return null;
+  const hyd = src.hydranty || {}, hoses = hyd.hadice && hyd.hadice.vadne || [];
+  const verdict = hyd.zaver && String(hyd.zaver.vysledek || '').trim();
+  const lights = ((src.no && src.no.seznam) || []).filter(badLight);
+  const lines = [];
+  if (verdict && norm(verdict) !== 'odpovida') lines.push(h('div', { class: 'find-title' }, 'Hydranty – výrok Závěru'), h('div', { class: 'find' }, verdict));
+  if (hoses.length) {
+    lines.push(h('div', { class: 'find-title' }, `Hydranty – hadice (${hoses.length} z ${hyd.hadice.celkem}${hyd.hadice.datum ? ', TZ ' + czDate(hyd.hadice.datum) : ''})`));
+    hoses.forEach(v => lines.push(h('div', { class: 'find' }, `${v.id} · ${v.umisteni}: ${v.vysledek}`)));
+  }
+  if (lights.length) {
+    lines.push(h('div', { class: 'find-title' }, `Nouzové osvětlení (${lights.length} z ${src.no.seznam.length})`));
+    lights.forEach(r => lines.push(h('div', { class: 'find' }, `${r.umisteni}: ${r.stav}`)));
+  }
+  return lines.length ? h('div', { class: 'card alert' }, h('div', { style: 'font-weight:650;margin-bottom:4px' }, 'Minule zjištěno'), lines) : null;
+}
+
 /* Hydranty, nouzové osvětlení a ostatní PBZ – stejné sekce pro objekt i pro „celý dům“ u vchodu. */
 function deviceSections(draft, src, rerender) {
   const out = [];
@@ -785,14 +831,15 @@ function deviceSections(draft, src, rerender) {
       h('p', { class: 'muted' }, 'Tlaky v MPa, průtok v l/s, s desetinnou čárkou. Měření lze zapsat i při stavu Beze změn.'),
       hyd && hyd.priloha2 && hyd.priloha2.length ? [
         h('div', { style: 'font-weight:650;margin:6px 0 2px' }, 'Hydranty v Příloze 2 (minulé hodnoty)'),
-        hyd.priloha2.map(row => h('div', { class: 'item' + (measured.has(norm(row.umisteni) + '|' + norm(row.id)) ? ' picked' : '') },
+        hyd.priloha2.map(row => { const hose = hoseDefect(hyd, row); return h('div', { class: 'item' + (measured.has(norm(row.umisteni) + '|' + norm(row.id)) ? ' picked' : '') + (hose ? ' bad' : '') },
           h('div', { class: 'item-head' }, h('span', null, `${row.id ? row.id + ' ' : ''}${row.umisteni}`),
+            hose ? h('span', { class: 'badge bad' }, hose.vysledek) : null,
             h('button', { class: 'btn small', type: 'button', onclick: () => {
               const m = { id: row.id, umisteni: row.umisteni }; for (const k of MEASURE_KEYS) m[k] = '';
               for (const k of MEASURE_KEYS) if (row[k] !== undefined) m[k] = '';
               m._sloupce = MEASURE_KEYS.filter(k => row[k] !== undefined);
               draft.hyd_mereni.push(m); rerender(); } }, 'Zapsat měření')),
-          h('div', { class: 'muted' }, MEASURE_KEYS.filter(k => row[k] !== undefined).map(k => `${MEASURE_NAME[k].split(' (')[0]} ${row[k] || '—'}`).join(' · ')))),
+          h('div', { class: 'muted' }, MEASURE_KEYS.filter(k => row[k] !== undefined).map(k => `${MEASURE_NAME[k].split(' (')[0]} ${row[k] || '—'}`).join(' · '))); }),
       ] : null,
       draft.hyd_mereni.map((m, i) => {
         const keys = m._sloupce && m._sloupce.length ? m._sloupce : ['tlak_p1', 'tlak_p2', 'tlak_rozdil', 'prutok'];
@@ -851,6 +898,7 @@ function renderChecklist(draft) {
     field('Vlastník (SVJ, BD, firma)', draft, 'subjekt', draft, { required: true }),
     draft.novy_objekt === true ? novyPredlohaCard(draft, rerender) : null));
   const npred = novyPred(draft);
+  if (draft.novy_objekt !== true) { const found = previousFindings(src); if (found) app.append(found); }
 
   // Rozsah: jen části, které objekt má (podle dokumentů z exportu); ostatní schované jako „Netýká se“.
   const casti = src && Array.isArray(src.casti) && src.casti.length && draft.novy_objekt !== true ? src.casti : null;
@@ -944,12 +992,13 @@ function renderChecklist(draft) {
           full ? h('div', { class: 'grid2' }, field('Výrobce', row, 'vyrobce', draft, { required: row.akce !== 'EVIDENCE' }),
             field('Model / typ', row, 'model', draft, { required: row.akce !== 'EVIDENCE' })) : null,
           full ? h('div', { class: 'grid2' }, field('Rok výroby', row, 'rok_vyroby', draft, { inputmode: 'numeric', required: row.akce === 'EVIDENCE' }),
-            row.akce === 'EVIDENCE' ? field('Rok poslední TZ', row, 'rok_tz', draft, { inputmode: 'numeric', required: true }) : h('div')) : null,
+            row.akce === 'EVIDENCE' ? field(String(row.rok_tz || '').trim() && !String(row.pristi_tz || '').trim() ? 'Příští TZ (zapsán rok poslední TZ ' + row.rok_tz + ')' : 'Příští TZ', row, 'pristi_tz', draft, { inputmode: 'numeric', placeholder: 'prázdné = spočítá se' }) : h('div')) : null,
+          row.akce === 'EVIDENCE' ? h('div', { class: 'grid2' }, field('Vyřazen (rok)', row, 'vyrazen', draft, { inputmode: 'numeric', placeholder: 'prázdné = spočítá se' }), h('div')) : null,
           full ? field('Umístění', row, 'umisteni', draft, { required: row.akce !== 'EVIDENCE' }) : null,
           (row.akce === 'TZ' || row.akce === 'OPR') ? h('p', { class: 'muted', style: 'margin:4px 0 0' }, `Provedeno v roce kontroly (${yearOf(draft)}).`) : null);
       }),
       h('button', { class: 'btn', type: 'button', onclick: () => {
-        draft.php.push({ akce: draft.novy_objekt === true ? 'EVIDENCE' : inv ? 'NOVY' : 'TZ', vyrobni_cislo: '', nove_vyrobni_cislo: '', druh: '', vyrobce: '', model: '', rok_vyroby: '', rok_tz: '', umisteni: '' });
+        draft.php.push({ akce: draft.novy_objekt === true ? 'EVIDENCE' : inv ? 'NOVY' : 'TZ', vyrobni_cislo: '', nove_vyrobni_cislo: '', druh: '', vyrobce: '', model: '', rok_vyroby: '', rok_tz: '', pristi_tz: '', vyrazen: '', umisteni: '' });
         if (draft.stavy.php !== 'zmeny') draft.stavy.php = 'zmeny';
         rerender(); } }, inv ? '+ Nový přístroj' : '+ Přidat přístroj / akci'),
     ], true));
@@ -1165,6 +1214,8 @@ function novyHydranty(draft, pred, errors) {
     lines = String(nh.text || '').split('\n').map(x => x.trim()).filter(Boolean);
     recs = String(nh.doporuceni || (K.doporuceni || []).join('\n')).split('\n').map(x => x.trim()).filter(Boolean);
     if (lines.length < 2) errors.push('Hydranty – Závěr: rozepiš závady (na řádky pod první řádek textu závěru).');
+    const nedoplneno = [...lines, ...recs].find(x => x.includes('…'));
+    if (nedoplneno) errors.push(`Hydranty – Závěr: doplňte text místo „…“ (závadu, termín): „${nedoplneno}“.`);
   }
   if (rows.length === 1) recs = recs.map(r => (r === (K.doporuceni || [])[0] ? K.doporuceni_1 : r));
   if (lines.length > pred.hydranty.text_radku) errors.push(`Hydranty – Závěr: text má ${lines.length} řádků, předloha jich má ${pred.hydranty.text_radku}.`);
@@ -1368,13 +1419,21 @@ function novyHydEditor(draft, pred, rerender) {
     P1_DALSI.map(([key, label]) => field(label, p1, key, draft, key.startsWith('pocet') ? { inputmode: 'numeric' } : {}))));
   out.push(h('div', { style: 'font-weight:650;margin:12px 0 2px' }, 'Závěr'));
   out.push(selectField('Zařízení … kontrolované v rozsahu příloh', K.vysledky || [], nh.vysledek, v => {
+    // Výrok se závadami předvyplní celé znění sekce (varianty z PC); rozepsaný text jiného výroku se neztratí.
+    const old = nh.vysledek, varianty = K.varianty_zaveru || {};
+    nh.rozepsane = nh.rozepsane || {};
+    if (old && old !== 'odpovídá') nh.rozepsane[old] = { text: nh.text || '', doporuceni: nh.doporuceni || '' };
     nh.vysledek = v;
-    if (v !== 'odpovídá' && !String(nh.text || '').trim()) nh.text = (K.text_odpovida || [''])[0] + '\n';
+    if (v !== 'odpovídá' && v !== old) {
+      if (nh.rozepsane[v]) { nh.text = nh.rozepsane[v].text; nh.doporuceni = nh.rozepsane[v].doporuceni; }
+      else if (varianty[v]) { nh.text = varianty[v].text.join('\n'); nh.doporuceni = varianty[v].doporuceni.join('\n'); }
+      else if (!String(nh.text || '').trim()) nh.text = (K.text_odpovida || [''])[0] + '\n';
+    }
     touch(draft); rerender();
   }));
   if (nh.vysledek === 'odpovídá') out.push(h('p', { class: 'muted' }, 'Bez závad: zapíše se obvyklý text závěru a obvyklá doporučení.'));
   else {
-    out.push(field(`Text závěru – první řádek navazuje na výrok, na dalších rozepiš závady (předloha má ${pred.hydranty.text_radku} řádků)`, nh, 'text', draft, { multiline: true }));
+    out.push(field(`Celé znění Závěru – „…“ nahraď závadou a termínem, text lze upravit (předloha má ${pred.hydranty.text_radku} řádků)`, nh, 'text', draft, { multiline: true }));
     if (!nh.doporuceni) nh.doporuceni = (K.doporuceni || []).join('\n');
     out.push(field(`Doporučení – jedno na řádek (místo pro ${pred.hydranty.doporuceni_max})`, nh, 'doporuceni', draft, { multiline: true }));
     out.push(h('div', { class: 'row' }, catalogBtn('hydranty', '', t => { nh.doporuceni = [String(nh.doporuceni || '').trim(), t].filter(Boolean).join('\n'); touch(draft); rerender(); })));
@@ -1525,8 +1584,9 @@ function noEditor(draft, no, rerender) {
       no.seznam.map(r => {
         const value = state(r);
         const custom = !NO_STAVY.includes(value);
-        return h('div', { class: 'item' + (value !== r.stav ? ' picked' : '') },
-          h('div', { class: 'item-head' }, h('span', null, r.umisteni), h('span', { class: 'badge' + (norm(value) !== 'vyhovuje' ? ' draft' : '') }, value || '—')),
+        const bad = badLight({ stav: value });
+        return h('div', { class: 'item' + (value !== r.stav ? ' picked' : '') + (bad ? ' bad' : '') },
+          h('div', { class: 'item-head' }, h('span', null, r.umisteni), h('span', { class: 'badge' + (bad ? ' bad' : '') }, value || '—')),
           r.typ && r.typ !== '-' ? h('div', { class: 'muted' }, r.typ) : null,
           h('select', { style: 'margin-top:6px', onchange: e => {
             const v = e.target.value === '__jine' ? (prompt('Stav svítidla:', custom ? value : '') || value) : e.target.value;
@@ -1732,7 +1792,11 @@ const od = {
     const response = await fetch(`${this.base()}/token`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ client_id: this.cfg().clientId, scope: OD_SCOPE, ...params }) });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.access_token) throw new Error(data.error_description || data.error || ('HTTP ' + response.status));
+    if (!response.ok || !data.access_token) {
+      const error = new Error(data.error_description || data.error || ('HTTP ' + response.status));
+      error.prihlaseni = response.status === 400 || response.status === 401 || data.error === 'invalid_grant';
+      throw error;
+    }
     store.set('revize.onedrive.token', { access: data.access_token, refresh: data.refresh_token || (this.tokens() || {}).refresh,
       exp: Date.now() + (Number(data.expires_in) || 3600) * 1000 });
   },
@@ -1752,8 +1816,18 @@ const od = {
     const t = this.tokens();
     if (!t) throw new Error('Telefon není propojen s OneDrive (O aplikaci › OneDrive).');
     if (t.exp > Date.now() + 60000) return t.access;
-    try { await this._token({ grant_type: 'refresh_token', refresh_token: t.refresh }); return this.tokens().access; }
-    catch (e) { localStorage.removeItem('revize.onedrive.token'); throw new Error('Přihlášení k OneDrive vypršelo – přihlas se znovu (O aplikaci › OneDrive).'); }
+    // Souběžná volání (odeslání + stažení seznamu) obnovují token jednou.
+    if (!this._obnova) {
+      this._obnova = (async () => {
+        try { await this._token({ grant_type: 'refresh_token', refresh_token: t.refresh }); return this.tokens().access; }
+        catch (e) {
+          if (!e.prihlaseni) throw new Error('OneDrive teď nejde obnovit přihlášení (' + e.message + ') – zkusí se to znovu.');
+          localStorage.removeItem('revize.onedrive.token');
+          throw new Error('Přihlášení k OneDrive vypršelo – přihlas se znovu (O aplikaci › OneDrive).');
+        }
+      })().finally(() => { this._obnova = null; });
+    }
+    return this._obnova;
   },
   async graph(path, opts = {}) {
     const response = await fetch('https://graph.microsoft.com/v1.0/me/drive/root:/' + path.split('/').map(encodeURIComponent).join('/') + (opts.suffix || ''),
@@ -1813,8 +1887,10 @@ function restoreBackup(file) {
 /* Automatické odeslání uložených checklistů (a jednou denně záloha) – po uložení, při startu, při návratu
    signálu a při návratu do aplikace. Tiché: chyby jen poznamená (karta Neodesláno ukáže, co zbývá). */
 async function autoSend() {
-  if (autoSend.running || syncOneDrive.running || !od.connected() || !navigator.onLine) return 0;
+  if (!od.connected() || !navigator.onLine) return 0;
+  if (autoSend.running || syncOneDrive.running) { autoSend.znovu = true; return 0; }
   autoSend.running = true;
+  autoSend.znovu = false;
   let sent = 0;
   try {
     for (const draft of Object.values(drafts)) {
@@ -1831,11 +1907,13 @@ async function autoSend() {
     autoSend.running = false;
     updateUnsent();
     if (sent && (!location.hash || location.hash === '#/')) renderList();
+    if (autoSend.znovu) setTimeout(autoSend, 0);
   }
   return sent;
 }
 async function syncOneDrive() {
   if (syncOneDrive.running) return;
+  if (autoSend.running || autoPull.running) { toast('Synchronizace s OneDrive právě probíhá – zkus to za chvíli.', 4000); return; }
   syncOneDrive.running = true;
   try {
     toast('Synchronizuji s OneDrive…', 20000);

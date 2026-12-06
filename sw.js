@@ -5,7 +5,7 @@
  * čeká na síť nejvýš SIT_LIMIT ms. Při nové verzi stačí zvýšit CACHE – nová verze se stáhne
  * celá najednou (mimo mezipaměť prohlížeče) a aplikace ohlásí, že ji stačí zavřít a otevřít.
  */
-const CACHE = 'revize-pwa-1.6.0';
+const CACHE = 'revize-pwa-1.6.4';
 const FILES = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest',
   './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'];
 const SIT_LIMIT = 3000;
@@ -35,7 +35,7 @@ self.addEventListener('fetch', event => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(key, { ignoreSearch: true }) || (navigation ? await cache.match('./index.html') : undefined);
     const network = fetch(request).then(response => {
-      if (response.ok && response.type === 'basic') cache.put(key, response.clone());
+      if (response.ok && response.type === 'basic' && !response.redirected) cache.put(key, response.clone());
       return response;
     });
     if (cached) {

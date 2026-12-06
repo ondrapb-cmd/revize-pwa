@@ -92,3 +92,9 @@ a { color: var(--accent); }
 .pick:active { background: var(--chip); }
 /* Část „pro celý dům“ uvnitř checklistu vchodu */
 .card.shared { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.item.bad { border-color: #c62828; box-shadow: inset 3px 0 0 #c62828; }
+.badge.bad { background: #fde2e2; color: #a40000; }
+.card.alert { border-color: #c62828; box-shadow: inset 4px 0 0 #c62828; }
+.card.alert .find-title { font-weight: 650; margin-top: 8px; color: #a40000; }
+.card.alert .find { font-size: 14px; padding: 2px 0; }
+@media (prefers-color-scheme: dark) { .badge.bad { background: #5a1a1a; color: #ffb4b4; } .card.alert .find-title { color: #ff9a9a; } .item.bad, .card.alert { border-color: #e05a5a; box-shadow: inset 4px 0 0 #e05a5a; } }
