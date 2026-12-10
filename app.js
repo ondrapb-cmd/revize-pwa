@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.6.4';
+const APP_VERSION = '1.7.0';
 const ROLES = [
   ['po', 'A – Preventivní prohlídka PO'], ['php', 'B – Hasicí přístroje'], ['hydranty', 'B2 – Hydranty'],
   ['pozarni_dvere', 'C – Požární uzávěry'], ['nouzove_osvetleni', 'C – Nouzové osvětlení'], ['ucpavky', 'C – Ucpávky'],
@@ -268,7 +268,8 @@ function sourceOf(draft) {
   if (draft.zdroj && draft.zdroj_pevny) return draft.zdroj;
   return (draft.zdroj && seznam.polozky.find(o => o.id === draft.zdroj.id)) || draft.zdroj || null;
 }
-function touch(draft) { draft.zmeneno = new Date().toISOString(); if (draft.stav === 'ulozeno') draft.stav = 'zmeneno'; drafts[draft.id] = draft; saveDrafts(); }
+/* Každá úprava zruší volbu „do automatu“: změněný checklist se musí potvrdit znovu (jinak by PC zpracoval i starší verzi). */
+function touch(draft) { draft.zmeneno = new Date().toISOString(); delete draft.auto; if (draft.stav === 'ulozeno') draft.stav = 'zmeneno'; drafts[draft.id] = draft; saveDrafts(); }
 
 const sameList = (a, b) => JSON.stringify((a || []).map(x => String(x || '').trim()).filter(Boolean)) === JSON.stringify((b || []).map(x => String(x || '').trim()).filter(Boolean));
 function rowState(row, draft) {
@@ -526,8 +527,11 @@ function build(draft) {
     objekty: [object],
   };
   // Podle složky správce zařadí program na PC objekt do správné dávky („Z telefonu“).
-  if (src && src.slozka) result.telefon = { id: src.id, slozka: src.slozka, sada: src.sada || '', aplikace: APP_VERSION };
-  else if (nparts) result.telefon = { slozka: nparts.pred.slozka, sada: nparts.pred.sada, aplikace: APP_VERSION };
+  if (src && src.slozka) {
+    result.telefon = { id: src.id, slozka: src.slozka, sada: src.sada || '', aplikace: APP_VERSION };
+    // Autopilot na PC: jen stávající objekt, který uživatel dvakrát potvrdil jako „Poslat do automatu“ (od 1.7.0).
+    if (draft.auto === true && !draft.novy_objekt) result.telefon.auto = true;
+  } else if (nparts) result.telefon = { slozka: nparts.pred.slozka, sada: nparts.pred.sada, aplikace: APP_VERSION };
   return result;
 }
 
@@ -792,21 +796,29 @@ function sharedStarted(shared) {
    (příloha 3), výrok Závěru jiný než „odpovídá“ a svítidla NO ve stavu jiném než „vyhovuje“. PHP se neukazují. */
 const digitsOf = text => { const m = /\d+/.exec(String(text || '')); return m ? m[0] : ''; };
 const squash = text => norm(text).replace(/\s+/g, ' ');
-function hoseDefect(hyd, row) {
-  const list = (hyd && hyd.hadice && hyd.hadice.vadne) || [];
-  return list.find(v => squash(v.umisteni) === squash(row.umisteni)
+/* Vadné hadice se ukazují jen první rok po tlakové zkoušce (datum zkoušky v příloze 3; bez data nelze stáří
+   ověřit, tak se neukážou). Porovnává se s datem kontroly checklistu, jinak s dneškem. */
+function hoseList(hyd, draft) {
+  const info = hyd && hyd.hadice;
+  if (!info || !/^\d{4}-\d{2}-\d{2}$/.test(info.datum || '')) return [];
+  const until = (Number(info.datum.slice(0, 4)) + 1) + info.datum.slice(4);   // výročí zkoušky
+  const now = (draft && draft.datum) || todayIso();
+  return now < until ? (info.vadne || []) : [];
+}
+function hoseDefect(hyd, row, draft) {
+  return hoseList(hyd, draft).find(v => squash(v.umisteni) === squash(row.umisteni)
     && (!digitsOf(v.id) || !digitsOf(row.id) || digitsOf(v.id) === digitsOf(row.id)));
 }
 function badLight(row) { return !!String(row.stav || '').trim() && norm(row.stav) !== 'vyhovuje'; }
-function previousFindings(src) {
+function previousFindings(src, draft) {
   if (!src) return null;
-  const hyd = src.hydranty || {}, hoses = hyd.hadice && hyd.hadice.vadne || [];
+  const hyd = src.hydranty || {}, hoses = hoseList(hyd, draft);
   const verdict = hyd.zaver && String(hyd.zaver.vysledek || '').trim();
   const lights = ((src.no && src.no.seznam) || []).filter(badLight);
   const lines = [];
   if (verdict && norm(verdict) !== 'odpovida') lines.push(h('div', { class: 'find-title' }, 'Hydranty – výrok Závěru'), h('div', { class: 'find' }, verdict));
   if (hoses.length) {
-    lines.push(h('div', { class: 'find-title' }, `Hydranty – hadice (${hoses.length} z ${hyd.hadice.celkem}${hyd.hadice.datum ? ', TZ ' + czDate(hyd.hadice.datum) : ''})`));
+    lines.push(h('div', { class: 'find-title' }, `Hydranty – hadice (${hoses.length} z ${hyd.hadice.celkem}, TZ ${czDate(hyd.hadice.datum)})`));
     hoses.forEach(v => lines.push(h('div', { class: 'find' }, `${v.id} · ${v.umisteni}: ${v.vysledek}`)));
   }
   if (lights.length) {
@@ -831,7 +843,7 @@ function deviceSections(draft, src, rerender) {
       h('p', { class: 'muted' }, 'Tlaky v MPa, průtok v l/s, s desetinnou čárkou. Měření lze zapsat i při stavu Beze změn.'),
       hyd && hyd.priloha2 && hyd.priloha2.length ? [
         h('div', { style: 'font-weight:650;margin:6px 0 2px' }, 'Hydranty v Příloze 2 (minulé hodnoty)'),
-        hyd.priloha2.map(row => { const hose = hoseDefect(hyd, row); return h('div', { class: 'item' + (measured.has(norm(row.umisteni) + '|' + norm(row.id)) ? ' picked' : '') + (hose ? ' bad' : '') },
+        hyd.priloha2.map(row => { const hose = hoseDefect(hyd, row, draft); return h('div', { class: 'item' + (measured.has(norm(row.umisteni) + '|' + norm(row.id)) ? ' picked' : '') + (hose ? ' bad' : '') },
           h('div', { class: 'item-head' }, h('span', null, `${row.id ? row.id + ' ' : ''}${row.umisteni}`),
             hose ? h('span', { class: 'badge bad' }, hose.vysledek) : null,
             h('button', { class: 'btn small', type: 'button', onclick: () => {
@@ -898,7 +910,7 @@ function renderChecklist(draft) {
     field('Vlastník (SVJ, BD, firma)', draft, 'subjekt', draft, { required: true }),
     draft.novy_objekt === true ? novyPredlohaCard(draft, rerender) : null));
   const npred = novyPred(draft);
-  if (draft.novy_objekt !== true) { const found = previousFindings(src); if (found) app.append(found); }
+  if (draft.novy_objekt !== true) { const found = previousFindings(src, draft); if (found) app.append(found); }
 
   // Rozsah: jen části, které objekt má (podle dokumentů z exportu); ostatní schované jako „Netýká se“.
   const casti = src && Array.isArray(src.casti) && src.casti.length && draft.novy_objekt !== true ? src.casti : null;
@@ -1678,6 +1690,11 @@ function showResult(draft, box) {
     return;
   }
   const all = [draft, ...shared];
+  // Automat (autopilot na PC): jen stávající objekt bez společných částí domu; dvojí potvrzení dřív, než checklist odejde.
+  if (automatZapnut() && od.configured() && !draft.novy_objekt && !shared.length && draft.stav !== 'ulozeno' && draft.auto === undefined) {
+    potvrdAutomat(draft, box, () => showResult(draft, box));
+    return;
+  }
   const files = all.map(d => ({ draft: d, json: JSON.stringify(build(d), null, 2), name: fileName(d) }));
   const auto = od.configured();
   if (auto) {
@@ -1708,6 +1725,49 @@ function showResult(draft, box) {
   render();
   box.scrollIntoView({ behavior: 'smooth', block: 'start' });
   if (auto && !sent) autoSend().then(render);
+}
+/* ------------------------------------------------------------------ Poslat do automatu (autopilot na PC, od 1.7.0)
+   Volitelné (O aplikaci › Automat). Souhrn se skládá z dat checklistu v telefonu – z PC se nic nevrací.
+   První potvrzení = tlačítko, druhé = potvrzovací okno; teprve potom checklist odejde s příznakem telefon.auto. */
+const automatZapnut = () => store.get('revize.automat', false) === true;
+function souhrnProAutomat(draft) {
+  const o = build(draft).objekty[0] || {};
+  const rows = [];
+  const pocty = (seznam, klic) => (seznam || []).reduce((m, r) => { m[r[klic]] = (m[r[klic]] || 0) + 1; return m; }, {});
+  const php = Object.entries(pocty(o.php_zmeny, 'akce')).map(([a, n]) => `${PHP_ACTIONS[a] || a} ${n}×`);
+  if (php.length) rows.push('Hasicí přístroje: ' + php.join(', '));
+  if ((o.php_opravy || []).length) rows.push(`Oprava údajů hasicích přístrojů: ${o.php_opravy.length}×`);
+  if ((o.php_evidence || []).length) rows.push(`Evidence stávajících hasicích přístrojů: ${o.php_evidence.length}×`);
+  const mereni = (o.hydranty_mereni || []).filter(m => Object.keys(m).some(k => k !== 'id' && k !== 'umisteni')).length;
+  if (mereni) rows.push(`Měření hydrantů: ${mereni} řádků`);
+  if ((o.hydranty_zavady || []).length) rows.push(`Závady hydrantů: ${o.hydranty_zavady.length}`);
+  if (o.hydranty_zaver) rows.push('Závěr hydrantů: ' + (o.hydranty_zaver.vysledek || 'změněn'));
+  if ((o.po_a || []).length) rows.push(`Kontrola PO – změněné řádky A: ${o.po_a.length}`);
+  if ((o.po_c || []).length) rows.push(`Kontrola PO – řádky C: ${o.po_c.length}`);
+  if ((o.po_d || []).length) rows.push(`Kontrola PO – řádky D: ${o.po_d.length}`);
+  if (((o.prohlidka_po || {}).nove_zavady || []).length) rows.push(`Nové závady Kontroly PO: ${o.prohlidka_po.nove_zavady.length}`);
+  for (const [role, list] of Object.entries(o.pbz_zmeny || {})) if ((list || []).length) rows.push(`${ROLE_NAME[role] || role}: ${list.length} změn`);
+  if (o.pbz_doklad) rows.push('Doklad PBZ – nouzové osvětlení: změněn text');
+  if ((o.no_seznam || []).length) rows.push(`Svítidla nouzového osvětlení – změněný stav: ${o.no_seznam.length}`);
+  if (!rows.length) rows.push('Beze změn v dokumentech (jen nové datum kontroly).');
+  return rows;
+}
+function potvrdAutomat(draft, box, dalsi) {
+  const rows = souhrnProAutomat(draft);
+  const volba = auto => { draft.auto = auto; drafts[draft.id] = draft; saveDrafts(true); dalsi(); };
+  box.replaceChildren(h('div', { class: 'card' },
+    h('div', { style: 'font-weight:650' }, `Poslat do automatu: ${draft.adresa}`),
+    h('p', { class: 'muted' }, `Datum kontroly ${czDate(draft.datum)}. Podle checklistu se v dokumentech změní:`),
+    h('ul', null, rows.map(r => h('li', null, r))),
+    h('p', { class: 'muted' }, 'PC po zapnutí checklist převezme, zpracuje a – když nevznikne žádné upozornění – sám zapíše do dokumentů. '
+      + 'Zpět do telefonu se nic nevrací; upozornění uvidíš až u PC.'),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn primary grow', type: 'button', onclick: () => {
+        if (!confirm(`Opravdu poslat do automatu?\n\n${draft.adresa}, ${czDate(draft.datum)}\n\n${rows.join('\n')}\n\nPC to po zapnutí samo zpracuje a zapíše do dokumentů.`)) return;
+        volba(true);
+      } }, 'Poslat do automatu'),
+      h('button', { class: 'btn', type: 'button', onclick: () => volba(false) }, 'Jen odeslat (převezmu na PC ručně)'))));
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 function markSaved(draft) { draft.stav = 'ulozeno'; draft.ulozeno = new Date().toISOString(); drafts[draft.id] = draft; saveDrafts(true); toast('Checklist uložen.'); }
 async function shareJson(files) {
@@ -1744,6 +1804,12 @@ function renderAbout() {
       h('button', { class: 'btn primary', type: 'button', onclick: () => {
         store.set('revize.onedrive', { ...cfg, clientId: cfg.clientId.trim() }); od.login().catch(e => toast(e.message, 6000)); } }, od.connected() ? 'Přihlásit znovu' : 'Přihlásit k OneDrive'),
       od.connected() ? h('button', { class: 'btn', type: 'button', onclick: () => { od.logout(); renderAbout(); } }, 'Odhlásit') : null)));
+  app.append(h('div', { class: 'card' },
+    h('div', { style: 'font-weight:650' }, 'Automat (autopilot na PC)'),
+    h('p', { class: 'muted' }, 'Zapnuto: u hotového checklistu stávajícího objektu se před odesláním zobrazí souhrn změn a tlačítko '
+      + '„Poslat do automatu“ (dvojí potvrzení). PC takový checklist po zapnutí samo zpracuje. Vypnuto: odesílání jako dřív.'),
+    h('div', { class: 'row' }, h('button', { class: 'btn' + (automatZapnut() ? ' primary' : ''), type: 'button', onclick: () => {
+      store.set('revize.automat', !automatZapnut()); renderAbout(); } }, automatZapnut() ? 'Automat: zapnuto (vypnout)' : 'Automat: vypnuto (zapnout)'))));
   app.append(h('div', { class: 'card' },
     h('p', null, `Verze ${APP_VERSION}. Aplikace funguje i bez internetu. Seznam objektů a rozpracované checklisty jsou uložené jen v tomto telefonu.`),
     h('p', { class: 'muted' }, 'Na plochu ji přidáš v Safari: Sdílet › Přidat na plochu.'),
