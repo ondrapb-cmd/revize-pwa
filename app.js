@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.7.1';
+const APP_VERSION = '1.7.2';
 const ROLES = [
   ['po', 'A – Preventivní prohlídka PO'], ['php', 'B – Hasicí přístroje'], ['hydranty', 'B2 – Hydranty'],
   ['pozarni_dvere', 'C – Požární uzávěry'], ['nouzove_osvetleni', 'C – Nouzové osvětlení'], ['ucpavky', 'C – Ucpávky'],
@@ -389,6 +389,10 @@ function validate(draft) {
     if (state === 'zmeny' && !has && !(role === 'hydranty' && draft.hyd_mereni.length)) errors.push(`${name}: zapiš změny, nebo zvol Beze změn.`);
   }
   if (draft.hyd_mereni.length && draft.stavy.hydranty === 'netyka_se') errors.push('Hydranty: měření nelze uložit u stavu Netýká se.');
+  // Společný protokol domů v řadě (Náplavka 2, 4, 6): změna by platila pro všechny domy – jen „Beze změn“, změny na PC.
+  const skupina = draft.novy_objekt !== true && ((sourceOf(draft) || {}).hydranty || {}).skupina;
+  if (skupina && (draft.stavy.hydranty === 'zmeny' || draft.hyd_mereni.length || zaverChanged(draft, sourceOf(draft))))
+    errors.push(`Hydranty: společný protokol „${skupina}“ platí pro všechny jeho domy – zvol Beze změn (bez měření a Závěru), změny zapiš na PC.`);
   draft.po.zavady.forEach((z, i) => { if (!z.popis.trim()) errors.push(`A – závada ${i + 1}: chybí popis.`); });
   const serials = new Set();
   const inv = inventoryOf(draft);
@@ -879,6 +883,17 @@ function deviceSections(draft, src, rerender) {
   const npred = novyPred(draft);
   if (npred && npred.hydranty && draft.stavy.hydranty === 'zmeny') {
     out.push(section(draft, 'hydranty', `B2 – Hydranty – nový objekt (${draft.hyd_mereni.length})`, novyHydEditor(draft, npred, rerender), true));
+  }
+  // B2 – hydranty: společný protokol domů v řadě – jen pro čtení (změny by platily pro všechny domy)
+  else if (src && src.hydranty && src.hydranty.skupina && draft.stavy.hydranty !== 'netyka_se') {
+    const hyd = src.hydranty;
+    out.push(section(draft, 'hydranty', 'B2 – Hydranty – společný protokol', [
+      h('p', { class: 'muted card' }, `Dům má společný hydrantový protokol „${hyd.skupina}“. Zvol Beze změn – měření a Závěr se z telefonu nezapisují (platily by pro všechny domy); změny zapiš na PC.`),
+      (hyd.priloha2 || []).map(row => h('div', { class: 'item' },
+        h('div', { class: 'item-head' }, h('span', null, `${row.id ? row.id + ' ' : ''}${row.umisteni}`)),
+        h('div', { class: 'muted' }, MEASURE_KEYS.filter(k => row[k] !== undefined).map(k => `${MEASURE_NAME[k].split(' (')[0]} ${row[k] || '—'}`).join(' · ')))),
+      hyd.zaver ? h('p', { class: 'muted' }, 'Závěr: ' + (hyd.zaver.vysledek || '—')) : null,
+    ], true));
   }
   // B2 – hydranty: měření (Příloha 2) a Závěr
   else if (draft.stavy.hydranty === 'zmeny' || draft.stavy.hydranty === 'beze_zmen') {
