@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 const ROLES = [
   ['po', 'A – Preventivní prohlídka PO'], ['php', 'B – Hasicí přístroje'], ['hydranty', 'B2 – Hydranty'],
   ['pozarni_dvere', 'C – Požární uzávěry'], ['nouzove_osvetleni', 'C – Nouzové osvětlení'], ['ucpavky', 'C – Ucpávky'],
@@ -110,6 +110,14 @@ async function loadDrafts() {
     if (!merged[id] || String(d.zmeneno || '') > String(merged[id].zmeneno || '')) merged[id] = d;
   }
   drafts = merged;
+  // Starší koncepty nesou u „Evidence stávajícího“ rok POSLEDNÍ TZ – převést na rok PŘÍŠTÍ TZ (jako na PC).
+  for (const d of Object.values(drafts)) {
+    for (const row of (d && d.php) || []) {
+      if (row.akce !== 'EVIDENCE' || String(row.pristi_tz || '').trim() || !String(row.rok_tz || '').trim()) continue;
+      const next = pristiTzZeStarsiho(row);
+      if (next) { row.pristi_tz = String(next); row.rok_tz = ''; }
+    }
+  }
   if (Object.keys(fromLs).length) await writeDrafts();   // převod starých checklistů do IndexedDB
 }
 window.addEventListener('pagehide', () => { if (saveTimer) { clearTimeout(saveTimer); writeDrafts(); } });
@@ -194,6 +202,40 @@ function phpZivotnost(druh) {
   if (d.startsWith('ciste')) return 20;
   if (/^(s|co)/.test(d)) return 40;
   return /^(p|v)/.test(d) ? 20 : null;
+}
+/* Perioda tlakové zkoušky podle druhu – stejná pravidla jako PC (sprava_objektu.perioda_tz_php):
+   vodní / pěnové 3 roky, ostatní (prášek, sníh / CO₂, čisté hasivo) 5 let. */
+function phpPerioda(druh) {
+  const d = norm(druh).replace(/\s/g, '');
+  if (d.startsWith('ciste')) return 5;
+  if (/^(v|pe)/.test(d)) return 3;
+  return /^(s|co|p)/.test(d) ? 5 : null;
+}
+/* Příští TZ jako na PC (excel_nove.stav_noveho_php): sloupec = rok PŘÍŠTÍ tlakové zkoušky ze štítku. Prázdný = první rok
+   cyklu výroba + n × perioda, který není před rokem kontroly. Zdrojem pravdy jsou dokumenty (sloupec Oprava = příští TZ). */
+function pristiTzVychozi(row, kontrola) {
+  const made = Number(row.rok_vyroby), per = phpPerioda(row.druh);
+  if (!made || !per) return null;
+  return made + Math.max(1, Math.ceil((kontrola - made) / per)) * per;
+}
+/* Starší koncept / checklist nese rok POSLEDNÍ TZ (rok_tz) → příští = poslední + perioda (jako qt_novy_objekt.pristi_tz_radku). */
+function pristiTzZeStarsiho(row) {
+  const last = String(row.rok_tz || '').trim(), per = phpPerioda(row.druh);
+  return /^(19|20)\d\d$/.test(last) && per ? Number(last) + per : null;
+}
+/* Upozornění ke sloupci Příští TZ – jen informace, nic neblokuje (jako na PC, pravidlo RUCNI_TZ). */
+function pristiTzHint(row, kontrola) {
+  const given = String(row.pristi_tz || '').trim(), made = Number(row.rok_vyroby);
+  if (given) {
+    const y = Number(given);
+    if (!/^(19|20)\d\d$/.test(given)) return '';
+    if (made && y <= made) return `Příští TZ ${y} není po roce výroby ${made} – zapíše se, jak je zadáno.`;
+    if (y < kontrola) return `Příští TZ ${y} je už propadlá (kontrola ${kontrola}) – zapíše se, jak je zadáno.`;
+    return '';
+  }
+  const def = pristiTzVychozi(row, kontrola), life = phpZivotnost(row.druh);
+  if (!def) return '';
+  return life && def >= made + life ? `Prázdné: ${def} je konec životnosti – zapíše se jen Vyřazen.` : `Prázdné: zapíše se ${def}.`;
 }
 /* Jednoduchá pravidla (délky textů, formáty) posílá PC v seznam.json („pravidla“, pravidla_checklistu.py);
    výchozí hodnoty níže platí, dokud seznam pravidla nemá. Logická pravidla jsou ve validate(). */
@@ -467,8 +509,11 @@ function build(draft) {
         rok_vyroby: num(row.rok_vyroby), umisteni: text(row.umisteni) });
     }
     if (row.akce === 'EVIDENCE') {
-      // Příští TZ (od 1.6.2); starší koncept v telefonu může mít ještě rok poslední TZ – PC ho přepočítá.
+      // Příští TZ jako na PC (od 1.6.2); starší koncept s rokem poslední TZ se převede na příští (1.7.1), jen když druh
+      // perioda nezná, zůstane rok_tz a PC ho přepočítá.
+      const stary = !text(row.pristi_tz) && text(row.rok_tz) ? pristiTzZeStarsiho(row) : null;
       if (text(row.pristi_tz)) base.pristi_tz = num(row.pristi_tz);
+      else if (stary) base.pristi_tz = stary;
       else if (text(row.rok_tz)) base.rok_tz = num(row.rok_tz);
       if (text(row.vyrazen)) base.vyrazen = num(row.vyrazen);
     }
@@ -993,6 +1038,10 @@ function renderChecklist(draft) {
       draft.php.map((row, i) => {
         if (isLinked(row)) return null;
         const full = FULL_ROW.includes(row.akce);
+        // Příští TZ jako na PC: prázdné pole = výchozí rok z cyklu, upozornění na propadlou TZ se mění při psaní.
+        const tzHint = h('p', { class: 'muted', style: 'margin:2px 0 0' }, row.akce === 'EVIDENCE' ? pristiTzHint(row, yearOf(draft)) : '');
+        const tzAktualizuj = () => { tzHint.textContent = row.akce === 'EVIDENCE' ? pristiTzHint(row, yearOf(draft)) : ''; };
+        const tzVychozi = pristiTzVychozi(row, yearOf(draft));
         return h('div', { class: 'item' },
           h('div', { class: 'item-head' }, `${i + 1}. ${PHP_ACTIONS[row.akce]}`, removeBtn(() => { draft.php.splice(i, 1); rerender(); })),
           h('label', { class: 'field' }, h('span', null, 'Akce'),
@@ -1000,11 +1049,12 @@ function renderChecklist(draft) {
           field(row.akce === 'VYM' ? 'Výrobní číslo původního PHP' : 'Výrobní číslo', row, 'vyrobni_cislo', draft, { required: true, caps: 'none', placeholder: 'např. 049176/11' }),
           row.akce === 'VYM' ? field('Výrobní číslo nového PHP', row, 'nove_vyrobni_cislo', draft, { required: true, caps: 'none' }) : null,
           full ? h('label', { class: 'field' }, h('span', { class: 'req' }, 'Druh'),
-            h('select', { onchange: e => { row.druh = e.target.value; touch(draft); } }, [h('option', { value: '' }, '— vyber —'), ...DRUHY.map(d => h('option', { value: d, selected: d === row.druh }, d))])) : null,
+            h('select', { onchange: e => { row.druh = e.target.value; touch(draft); tzAktualizuj(); } }, [h('option', { value: '' }, '— vyber —'), ...DRUHY.map(d => h('option', { value: d, selected: d === row.druh }, d))])) : null,
           full ? h('div', { class: 'grid2' }, field('Výrobce', row, 'vyrobce', draft, { required: row.akce !== 'EVIDENCE' }),
             field('Model / typ', row, 'model', draft, { required: row.akce !== 'EVIDENCE' })) : null,
-          full ? h('div', { class: 'grid2' }, field('Rok výroby', row, 'rok_vyroby', draft, { inputmode: 'numeric', required: row.akce === 'EVIDENCE' }),
-            row.akce === 'EVIDENCE' ? field(String(row.rok_tz || '').trim() && !String(row.pristi_tz || '').trim() ? 'Příští TZ (zapsán rok poslední TZ ' + row.rok_tz + ')' : 'Příští TZ', row, 'pristi_tz', draft, { inputmode: 'numeric', placeholder: 'prázdné = spočítá se' }) : h('div')) : null,
+          full ? h('div', { class: 'grid2' }, field('Rok výroby', row, 'rok_vyroby', draft, { inputmode: 'numeric', required: row.akce === 'EVIDENCE', onchange: tzAktualizuj }),
+            row.akce === 'EVIDENCE' ? field(String(row.rok_tz || '').trim() && !String(row.pristi_tz || '').trim() ? 'Příští TZ (zapsán rok poslední TZ ' + row.rok_tz + ')' : 'Příští TZ', row, 'pristi_tz', draft, { inputmode: 'numeric', placeholder: tzVychozi ? 'prázdné = ' + tzVychozi : 'prázdné = spočítá se', onchange: tzAktualizuj }) : h('div')) : null,
+          row.akce === 'EVIDENCE' ? tzHint : null,
           row.akce === 'EVIDENCE' ? h('div', { class: 'grid2' }, field('Vyřazen (rok)', row, 'vyrazen', draft, { inputmode: 'numeric', placeholder: 'prázdné = spočítá se' }), h('div')) : null,
           full ? field('Umístění', row, 'umisteni', draft, { required: row.akce !== 'EVIDENCE' }) : null,
           (row.akce === 'TZ' || row.akce === 'OPR') ? h('p', { class: 'muted', style: 'margin:4px 0 0' }, `Provedeno v roce kontroly (${yearOf(draft)}).`) : null);
